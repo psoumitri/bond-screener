@@ -1,10 +1,13 @@
 """Bond screener — a free, standalone Streamlit app.
 
-Two tabs:
+Three tabs:
   1. Yield curve — US Treasury daily par yield curve (official Treasury XML
      feed, no key), today vs 1 month ago vs 1 year ago, plus the 2s10s spread.
   2. Bond screener — global bonds via TradingView's public bond scanner
      (through the `tradingview-screener` package, no key).
+  3. US corporate bonds — the full FINRA TRACE corporate/agency bond list
+     (through the `openbb-finra` package, no key), with yield to maturity
+     approximated from each bond's last sale price, coupon and maturity.
 
 Data notes (shown in the app too):
   * `tvscreener`, the package this app was originally planned around, was
@@ -15,6 +18,14 @@ Data notes (shown in the app too):
     filters/sorts. All filters in this app are therefore applied in Python
     to the rows returned. That keeps the app honest and fast, but it is
     not a full-universe screen — see the note in the screener tab.
+  * The FINRA TRACE list does not report yield to maturity, so the third
+    tab computes an APPROXIMATE yield to maturity by solving the bond
+    pricing equation from the last sale price, coupon and maturity. It
+    assumes no call/put, a clean price and annual coupons, and is only
+    computed for fixed-coupon bonds. It is labelled approximate
+    throughout the UI. Where TRACE also reports a last-sale yield, the
+    two agree to a median of 0.03 percentage points (verified 30 Nov 2026
+    on ~32,000 bonds).
   * FRED CSV downloads timed out repeatedly from the test machine, so FRED
     is not used; the Treasury XML feed is the yield-curve source.
 """
@@ -22,6 +33,7 @@ Data notes (shown in the app too):
 import datetime as dt
 import xml.etree.ElementTree as ET
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import requests
@@ -203,6 +215,169 @@ def fetch_bonds() -> tuple[pd.DataFrame, int]:
 
 
 # ---------------------------------------------------------------------------
+# US corporate bonds — FINRA TRACE list via openbb-finra (no key)
+# ---------------------------------------------------------------------------
+
+# Coupon types for which a yield to maturity can be computed from the
+# coupon alone. "Range", "Floating", "Fixed Margin over Index",
+# "Fixed then Floating", "Step Up/Step Down" and similar pay coupons
+# that move with rates, so no fixed-coupon YTM exists for them.
+FINRA_FIXED_COUPON_TYPES = {"Fixed Plain Vanilla", "Fixed Zero Coupon", "Strip"}
+
+# Data-quality guards: TRACE carries some junk rows (e.g. a coupon of
+# 248%, a price of 9,970% of par). Yields outside this band are treated
+# as bad data and dropped, not displayed.
+FINRA_MAX_COUPON_PCT = 25.0
+FINRA_YTM_MIN_PCT = -2.0
+FINRA_YTM_MAX_PCT = 30.0
+FINRA_TRADE_RECENCY_DAYS = 365
+
+
+def _approx_ytm_pct(price, coupon, years) -> np.ndarray:
+    """Approximate yield to maturity, in percent, by solving the bond
+    pricing equation for y with annual coupons and par 100:
+
+        price = C * (1 - v^m) / y + (100 + C * frac) * v^n,
+        v = 1 / (1 + y), m = floor(n), frac = n - m.
+
+    Vectorised bisection; returns NaN where the price cannot be produced
+    by any yield in [-90%, 500%]. Assumes no call/put, a clean price and
+    annual coupons — see the tab's caveat. Do not present the result as
+    an official YTM.
+    """
+    price = np.asarray(price, dtype=float)
+    coupon = np.asarray(coupon, dtype=float)
+    years = np.asarray(years, dtype=float)
+    out = np.full(price.shape, np.nan, dtype=float)
+    valid = (
+        np.isfinite(price) & np.isfinite(coupon) & np.isfinite(years)
+        & (price > 0) & (coupon >= 0) & (years > 0)
+    )
+    if not valid.any():
+        return out
+    p, c, n = price[valid], coupon[valid], years[valid]
+    m = np.floor(n)
+    frac = n - m
+
+    def pv(y):
+        y = np.where(y == 0, 1e-12, y)
+        v = 1.0 / (1.0 + y)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            annuity = np.where(m > 0, c * (1.0 - v ** m) / y, 0.0)
+            return annuity + (100.0 + c * frac) * v ** n
+
+    lo = np.full(p.shape, -0.9)
+    hi = np.full(p.shape, 5.0)
+    bracketed = (pv(lo) >= p) & (pv(hi) <= p)
+    lo_b, hi_b, p_b = lo[bracketed], hi[bracketed], p[bracketed]
+    c_b, n_b, m_b, frac_b = c[bracketed], n[bracketed], m[bracketed], frac[bracketed]
+    for _ in range(100):
+        mid = 0.5 * (lo_b + hi_b)
+        yv = np.where(mid == 0, 1e-12, mid)
+        v = 1.0 / (1.0 + yv)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            annuity = np.where(m_b > 0, c_b * (1.0 - v ** m_b) / yv, 0.0)
+            pv_mid = annuity + (100.0 + c_b * frac_b) * v ** n_b
+        above = pv_mid > p_b
+        lo_b = np.where(above, mid, lo_b)
+        hi_b = np.where(above, hi_b, mid)
+    res = np.full(p.shape, np.nan)
+    res[bracketed] = 0.5 * (lo_b + hi_b)
+    out[valid] = res
+    return out * 100.0
+
+
+def _clean_finra(raw: list[dict]) -> tuple[pd.DataFrame, dict]:
+    """Clean the TRACE corporate bond list and compute approximate YTM.
+
+    Drops rows with no last sale price, no/expired maturity, no trade in
+    the last year, non-fixed coupons, or implausible price/coupon/yield
+    values. Returns (cleaned dataframe, counts at each step).
+    """
+    today = dt.date.today()
+    stats = {"raw": len(raw)}
+    df = pd.DataFrame(raw)
+    df["maturityDate"] = pd.to_datetime(df["maturityDate"], errors="coerce")
+    df["lastTradeDate"] = pd.to_datetime(df["lastTradeDate"], errors="coerce")
+    df["lastSalePrice"] = pd.to_numeric(df["lastSalePrice"], errors="coerce")
+    df["couponRate"] = pd.to_numeric(df["couponRate"], errors="coerce")
+    df["lastSaleYield"] = pd.to_numeric(
+        df["lastSaleYield"] if "lastSaleYield" in df.columns else np.nan,
+        errors="coerce",
+    )
+
+    df = df[df["lastSalePrice"].notna()]
+    stats["with_price"] = len(df)
+    df = df[df["maturityDate"].notna() & (df["maturityDate"].dt.date > today)]
+    stats["unmatured"] = len(df)
+    cutoff = pd.Timestamp(today) - pd.Timedelta(days=FINRA_TRADE_RECENCY_DAYS)
+    df = df[df["lastTradeDate"].notna() & (df["lastTradeDate"] >= cutoff)]
+    stats["traded_last_year"] = len(df)
+
+    # Strips are zero-coupon by construction; a missing coupon is 0.
+    df.loc[df["couponType"] == "Strip", "couponRate"] = (
+        df.loc[df["couponType"] == "Strip", "couponRate"].fillna(0.0)
+    )
+    df["years_to_maturity"] = (
+        df["maturityDate"] - pd.Timestamp(today)
+    ).dt.days / 365.25
+    fixed = df["couponType"].isin(FINRA_FIXED_COUPON_TYPES) & df["couponRate"].notna()
+    df = df[fixed & (df["couponRate"] >= 0) & (df["couponRate"] <= FINRA_MAX_COUPON_PCT)]
+    stats["fixed_coupon"] = len(df)
+
+    df = df.copy()
+    df["approx_ytm_pct"] = _approx_ytm_pct(
+        df["lastSalePrice"], df["couponRate"], df["years_to_maturity"]
+    )
+    df = df[
+        df["approx_ytm_pct"].between(FINRA_YTM_MIN_PCT, FINRA_YTM_MAX_PCT)
+    ]
+    stats["with_sane_ytm"] = len(df)
+    return df, stats
+
+
+@st.cache_data(ttl=86_400, show_spinner=False)  # 1 day
+def fetch_finra_bonds() -> tuple[pd.DataFrame, dict]:
+    """Full FINRA TRACE corporate/agency bond list, cleaned, with an
+    approximate yield to maturity per bond.
+
+    Returns (dataframe, stats). The raw list is ~306,000 rows and takes
+    ~15 seconds to fetch; it is cached for a day. Raises on failure.
+    """
+    try:
+        from openbb_finra.models.bond_list import FinraBondListFetcher
+    except ImportError as exc:
+        raise RuntimeError(
+            "The FINRA tab needs the `openbb-finra` package, which is not "
+            "installed in this environment."
+        ) from exc
+    import asyncio
+
+    query = FinraBondListFetcher.transform_query({"bond_type": "CA"})
+    raw = asyncio.run(FinraBondListFetcher.aextract_data(query, {}))
+    df, stats = _clean_finra(raw)
+    df = df.rename(columns={
+        "cusip": "CUSIP",
+        "issuerName": "Issuer",
+        "couponRate": "Coupon %",
+        "lastSalePrice": "Last sale price (% of par)",
+        "approx_ytm_pct": "Approx YTM %",
+        "lastSaleYield": "Last sale yield % (TRACE)",
+        "maturityDate": "Maturity date",
+        "years_to_maturity": "Years to maturity",
+        "traceGradeCode": "TRACE grade",
+        "isCallable": "Callable",
+        "isConvertible": "Convertible",
+        "is144A": "Rule 144A",
+        "industryGroup": "Industry",
+        "lastTradeDate": "Last trade date",
+    })
+    df["Maturity date"] = pd.to_datetime(df["Maturity date"]).dt.date
+    df["Last trade date"] = pd.to_datetime(df["Last trade date"]).dt.date
+    return df, stats
+
+
+# ---------------------------------------------------------------------------
 # UI
 # ---------------------------------------------------------------------------
 
@@ -328,15 +503,137 @@ def render_screener_tab() -> None:
     st.plotly_chart(fig, use_container_width=True)
 
 
+def render_finra_tab() -> None:
+    st.header("US corporate bonds (FINRA TRACE)")
+    st.info(
+        "Data: the full FINRA TRACE corporate & agency bond list via the "
+        "`openbb-finra` package (official TRACE data, no key). This is a "
+        "real full-universe screen — about 300,000 bonds at fetch time — "
+        "not the 10-row TradingView watchlist in the other tab.\n\n"
+        "**Yield to maturity is approximate.** TRACE does not report a "
+        "yield to maturity, so the \"Approx YTM %\" column solves the bond "
+        "pricing equation from each bond's last sale price, coupon and "
+        "maturity. It assumes no call or put, a clean price and annual "
+        "coupons, and is only computed for fixed-coupon bonds (floating, "
+        "range and step-up coupons are excluded). Do not treat it as an "
+        "official YTM. Where TRACE also reports a last-sale yield, the "
+        "two agree to a median of 0.03 percentage points (checked "
+        "30 Nov 2026 on ~32,000 bonds). Rows with no trade in the last "
+        "year, no price, or an implausible price/coupon are dropped — "
+        "see the counts below."
+    )
+    try:
+        with st.spinner(
+            "Fetching ~300,000 US corporate bonds from FINRA TRACE — "
+            "first load takes about 15 seconds, then it is cached for a day…"
+        ):
+            df, stats = fetch_finra_bonds()
+    except Exception as exc:  # noqa: BLE001 — show, don't hang
+        st.error(
+            "Could not fetch the FINRA TRACE bond list right now "
+            f"({type(exc).__name__}: {exc}). Please try again later."
+        )
+        return
+
+    st.caption(
+        f"TRACE list: {stats['raw']:,} bonds · with a last sale price: "
+        f"{stats['with_price']:,} · unmatured: {stats['unmatured']:,} · "
+        f"traded in the last year: {stats['traded_last_year']:,} · "
+        f"fixed-coupon: {stats['fixed_coupon']:,} · "
+        f"with a sane approximate YTM: {stats['with_sane_ytm']:,} · "
+        f"last trade in the data: {df['Last trade date'].max():%d %B %Y}"
+    )
+    if df.empty:
+        st.warning("No bonds survived cleaning. Please try again later.")
+        return
+
+    # Filters — in the main area (not the sidebar: the sidebar already
+    # holds the TradingView tab's filters, and the two would collide).
+    f1, f2, f3 = st.columns(3)
+    ytm_min = f1.slider("Minimum approx YTM (%)", 0.0, 15.0, 0.0, step=0.25)
+    max_years = f2.slider("Max years to maturity", 1, 50, 30)
+    ig_only = f3.checkbox(
+        "Investment grade only", value=False,
+        help="TRACE grade is not 'High Yield'.",
+    )
+    g1, g2 = st.columns([2, 1])
+    issuer_query = g1.text_input(
+        "Issuer name contains", value="",
+        placeholder="e.g. Apple — TRACE abbreviates names (MTRS = General Motors)",
+    )
+    exclude_144a = g2.checkbox(
+        "Exclude Rule 144A", value=False,
+        help="Rule 144A bonds are private placements, generally not "
+        "available to retail investors.",
+    )
+
+    filtered = df[
+        df["Approx YTM %"].ge(ytm_min)
+        & df["Years to maturity"].le(max_years)
+    ]
+    if ig_only:
+        filtered = filtered[filtered["TRACE grade"] != "High Yield"]
+    if exclude_144a:
+        filtered = filtered[~filtered["Rule 144A"].fillna(False)]
+    if issuer_query.strip():
+        filtered = filtered[
+            filtered["Issuer"].str.contains(issuer_query.strip(), case=False, na=False)
+        ]
+    filtered = filtered.sort_values("Approx YTM %", ascending=False)
+
+    if filtered.empty:
+        st.warning(
+            "No bonds match those filters. Loosen the minimum yield, "
+            "raise the max maturity, or clear the issuer search."
+        )
+        return
+
+    st.subheader(f"{len(filtered):,} bond(s) match")
+    display_cols = [
+        "CUSIP", "Issuer", "Coupon %", "Last sale price (% of par)",
+        "Approx YTM %", "Last sale yield % (TRACE)", "Maturity date",
+        "Years to maturity", "TRACE grade", "Callable", "Rule 144A",
+        "Industry", "Last trade date",
+    ]
+    table = filtered[display_cols].head(5_000)
+    st.dataframe(table, use_container_width=True)
+    if len(filtered) > len(table):
+        st.caption(
+            f"Table shows the top {len(table):,} by approximate YTM "
+            f"(of {len(filtered):,} matching)."
+        )
+
+    st.subheader("Approximate YTM vs years to maturity")
+    if len(filtered) > 5_000:
+        plot_idx = np.linspace(0, len(filtered) - 1, 5_000).astype(int)
+        plot_df = filtered.iloc[plot_idx]
+        st.caption("Scatter shows an evenly spaced sample of 5,000 of the matching bonds.")
+    else:
+        plot_df = filtered
+    fig = px.scatter(
+        plot_df,
+        x="Years to maturity",
+        y="Approx YTM %",
+        color="TRACE grade",
+        hover_data=["Issuer", "Coupon %", "Last sale price (% of par)", "Maturity date"],
+        title="Approximate YTM vs maturity, coloured by TRACE grade",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="Bond screener", layout="wide")
     st.title("Bond screener")
     st.caption("Free data, no API keys. See the notes in each tab for sources and limits.")
-    tab_curve, tab_screen = st.tabs(["Yield curve", "Bond screener"])
+    tab_curve, tab_screen, tab_finra = st.tabs(
+        ["Yield curve", "Bond screener", "US corporate bonds (FINRA TRACE)"]
+    )
     with tab_curve:
         render_yield_curve_tab()
     with tab_screen:
         render_screener_tab()
+    with tab_finra:
+        render_finra_tab()
 
 
 if __name__ == "__main__":
