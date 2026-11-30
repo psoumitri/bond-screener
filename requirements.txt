@@ -1,0 +1,6 @@
+streamlit>=1.40
+plotly
+pandas
+tradingview-screener==3.2.2
+requests
+lxml

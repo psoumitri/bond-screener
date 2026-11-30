@@ -1,0 +1,343 @@
+"""Bond screener — a free, standalone Streamlit app.
+
+Two tabs:
+  1. Yield curve — US Treasury daily par yield curve (official Treasury XML
+     feed, no key), today vs 1 month ago vs 1 year ago, plus the 2s10s spread.
+  2. Bond screener — global bonds via TradingView's public bond scanner
+     (through the `tradingview-screener` package, no key).
+
+Data notes (shown in the app too):
+  * `tvscreener`, the package this app was originally planned around, was
+    discontinued on 30 Nov 2026 after a cease-and-desist from TradingView
+    and now contains no code. `tradingview-screener` is its replacement.
+  * Unauthenticated, TradingView's bond scanner returns only the top 10
+    matches (sorted by S&P rating, best first) and ignores server-side
+    filters/sorts. All filters in this app are therefore applied in Python
+    to the rows returned. That keeps the app honest and fast, but it is
+    not a full-universe screen — see the note in the screener tab.
+  * FRED CSV downloads timed out repeatedly from the test machine, so FRED
+    is not used; the Treasury XML feed is the yield-curve source.
+"""
+
+import datetime as dt
+import xml.etree.ElementTree as ET
+
+import pandas as pd
+import plotly.express as px
+import requests
+import streamlit as st
+
+# ---------------------------------------------------------------------------
+# Yield curve — US Treasury daily par yield curve (official, no key)
+# ---------------------------------------------------------------------------
+
+TREASURY_XML_URL = (
+    "https://home.treasury.gov/resource-center/data-chart-center/"
+    "interest-rates/pages/xml?data=daily_treasury_yield_curve"
+    "&field_tdr_date_value_month={yyyymm}"
+)
+TREASURY_HTML_URL = (
+    "https://home.treasury.gov/resource-center/data-chart-center/"
+    "interest-rates/TextView?type=daily_treasury_yield_curve"
+    "&field_tdr_date_value_month={yyyymm}"
+)
+
+# (label, years) — the tenors plotted, in order.
+TENORS = [
+    ("1 Mo", 1 / 12),
+    ("2 Mo", 2 / 12),
+    ("3 Mo", 3 / 12),
+    ("6 Mo", 6 / 12),
+    ("1 Yr", 1.0),
+    ("2 Yr", 2.0),
+    ("3 Yr", 3.0),
+    ("5 Yr", 5.0),
+    ("7 Yr", 7.0),
+    ("10 Yr", 10.0),
+    ("20 Yr", 20.0),
+    ("30 Yr", 30.0),
+]
+# XML property names from the Treasury feed, in the same order as TENORS.
+TREASURY_FIELDS = [
+    "BC_1MONTH", "BC_2MONTH", "BC_3MONTH", "BC_6MONTH",
+    "BC_1YEAR", "BC_2YEAR", "BC_3YEAR", "BC_5YEAR",
+    "BC_7YEAR", "BC_10YEAR", "BC_20YEAR", "BC_30YEAR",
+]
+HEADERS = {"User-Agent": "Mozilla/5.0 (bond-screener; Streamlit)"}
+
+
+@st.cache_data(ttl=86_400, show_spinner=False)  # 1 day
+def fetch_yield_curve_month(year: int, month: int) -> pd.DataFrame:
+    """One month of daily par yield curves from the Treasury XML feed.
+
+    Returns a DataFrame indexed by date, one column per tenor label.
+    Falls back to parsing the Treasury HTML table for the same month.
+    Raises on failure so the caller can show a friendly error.
+    """
+    yyyymm = f"{year}{month:02d}"
+    url = TREASURY_XML_URL.format(yyyymm=yyyymm)
+    resp = requests.get(url, headers=HEADERS, timeout=45)
+    resp.raise_for_status()
+    ns = {
+        "m": "http://schemas.microsoft.com/ado/2007/08/dataservices/metadata",
+        "d": "http://schemas.microsoft.com/ado/2007/08/dataservices",
+    }
+    root = ET.fromstring(resp.text)
+    rows = []
+    for props in root.findall(".//m:properties", ns):
+        def _get(tag: str):
+            el = props.find(f"d:{tag}", ns)
+            return el.text if el is not None else None
+
+        date = _get("NEW_DATE")
+        if not date:
+            continue
+        vals = {}
+        for (label, _), field in zip(TENORS, TREASURY_FIELDS):
+            try:
+                vals[label] = float(_get(field)) if _get(field) else None
+            except (TypeError, ValueError):
+                vals[label] = None
+        rows.append({"date": pd.to_datetime(date).date(), **vals})
+    if rows:
+        return pd.DataFrame(rows).set_index("date").sort_index()
+    # XML feed returned no entries — fall back to the HTML table.
+    return _fetch_yield_curve_month_html(yyyymm)
+
+
+def _fetch_yield_curve_month_html(yyyymm: str) -> pd.DataFrame:
+    url = TREASURY_HTML_URL.format(yyyymm=yyyymm)
+    resp = requests.get(url, headers=HEADERS, timeout=45)
+    resp.raise_for_status()
+    tables = pd.read_html(resp.text)  # needs lxml
+    df = tables[0]
+    df = df[["Date"] + [label for label, _ in TENORS]]
+    df["Date"] = pd.to_datetime(df["Date"]).dt.date
+    return df.set_index("Date").sort_index()
+
+
+def _curve_on_or_before(curves: pd.DataFrame, target: dt.date) -> pd.Series | None:
+    """The curve for `target`, or the latest curve on/before it."""
+    past = curves[curves.index <= target]
+    return past.iloc[-1] if len(past) else None
+
+
+def get_curves() -> tuple[pd.DataFrame, pd.Series, pd.Series | None, pd.Series | None]:
+    """Latest curve plus the curves ~1 month and ~1 year earlier.
+
+    Returns (all_recent_rows, latest, one_month_ago, one_year_ago).
+    """
+    today = dt.date.today()
+    months = {(today.year, today.month)}
+    one_month = today - dt.timedelta(days=31)
+    one_year = today - dt.timedelta(days=365)
+    months.add((one_month.year, one_month.month))
+    months.add((one_year.year, one_year.month))
+    frames = [fetch_yield_curve_month(y, m) for (y, m) in sorted(months)]
+    curves = pd.concat(frames).sort_index()
+    curves = curves[~curves.index.duplicated(keep="last")]
+    latest = curves.iloc[-1]
+    return (
+        curves,
+        latest,
+        _curve_on_or_before(curves, one_month),
+        _curve_on_or_before(curves, one_year),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bond screener — TradingView public bond scanner via tradingview-screener
+# ---------------------------------------------------------------------------
+
+BOND_COLUMNS = [
+    "name", "description", "current_coupon", "yield_to_maturity",
+    "yield_to_worst", "maturity_date", "years_to_maturity",
+    "bond_snp_rating_lt.tr", "bond_moody_rating_lt.tr",
+    "bond_fitch_rating_lt.tr", "country", "type", "bond_issuer_type",
+]
+INVESTMENT_GRADE = {"AAA", "AA+", "AA", "AA-", "A+", "A", "A-", "BBB+", "BBB", "BBB-"}
+
+
+@st.cache_data(ttl=3_600, show_spinner=False)  # 1 hour
+def fetch_bonds() -> tuple[pd.DataFrame, int]:
+    """Top bonds from TradingView's public bond scanner.
+
+    Returns (dataframe, total_matching_universe). The scanner only
+    returns its top 10 rows unauthenticated, sorted by S&P rating —
+    see the note in the screener tab. Raises on failure.
+    """
+    from tradingview_screener.screeners import bond
+
+    total, df = (
+        bond()
+        .select(*BOND_COLUMNS)
+        .get_scanner_data()
+    )
+    if df is None or df.empty:
+        return pd.DataFrame(columns=BOND_COLUMNS), int(total or 0)
+    df = df.copy()
+    # Normalise types for filtering/plotting.
+    df["yield_to_maturity"] = pd.to_numeric(df["yield_to_maturity"], errors="coerce")
+    df["yield_to_worst"] = pd.to_numeric(df["yield_to_worst"], errors="coerce")
+    df["current_coupon"] = pd.to_numeric(df["current_coupon"], errors="coerce")
+    df["years_to_maturity"] = pd.to_numeric(df["years_to_maturity"], errors="coerce")
+    df["maturity_date"] = pd.to_datetime(
+        df["maturity_date"].astype(str), format="%Y%m%d", errors="coerce"
+    ).dt.date
+    df = df.rename(columns={
+        "bond_snp_rating_lt.tr": "S&P rating",
+        "bond_moody_rating_lt.tr": "Moody's rating",
+        "bond_fitch_rating_lt.tr": "Fitch rating",
+        "current_coupon": "Coupon %",
+        "yield_to_maturity": "Yield to maturity %",
+        "yield_to_worst": "Yield to worst %",
+        "years_to_maturity": "Years to maturity",
+        "maturity_date": "Maturity date",
+        "name": "ISIN / ID",
+        "description": "Bond",
+        "country": "Country",
+        "type": "Type",
+        "bond_issuer_type": "Issuer type",
+    })
+    return df, int(total or 0)
+
+
+# ---------------------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------------------
+
+def render_yield_curve_tab() -> None:
+    st.header("US Treasury yield curve")
+    st.write(
+        "Daily par yield curve rates from the US Department of the Treasury "
+        "(official XML feed, no key). Curves are end-of-day, business days only."
+    )
+    try:
+        with st.spinner("Fetching the Treasury yield curve…"):
+            curves, latest, one_month, one_year = get_curves()
+    except Exception as exc:  # noqa: BLE001 — show, don't hang
+        st.error(
+            "Could not fetch the Treasury yield curve right now "
+            f"({type(exc).__name__}: {exc}). Please try again later."
+        )
+        return
+
+    latest_date = curves.index[-1]
+    st.caption(f"Latest curve: {latest_date:%d %B %Y}")
+    two_s10s = latest["10 Yr"] - latest["2 Yr"]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("10-year yield", f"{latest['10 Yr']:.2f}%")
+    c2.metric("2-year yield", f"{latest['2 Yr']:.2f}%")
+    c3.metric(
+        "2s10s spread",
+        f"{two_s10s:+.2f} pp",
+        help="10-year minus 2-year yield. Negative = inverted curve.",
+    )
+
+    plot_rows = []
+    for label, series in [
+        (f"{latest_date:%d %b %Y} (latest)", latest),
+        (f"{one_month.name:%d %b %Y} (1 month ago)", one_month),
+        (f"{one_year.name:%d %b %Y} (1 year ago)", one_year),
+    ]:
+        if series is None:
+            continue
+        for (tenor, years), value in zip(TENORS, series):
+            plot_rows.append(
+                {"Curve": label, "Years": years, "Tenor": tenor, "Yield %": value}
+            )
+    fig = px.line(
+        pd.DataFrame(plot_rows),
+        x="Years", y="Yield %", color="Curve",
+        markers=True, hover_data=["Tenor"],
+        title="Treasury par yield curve",
+    )
+    fig.update_layout(xaxis_title="Maturity (years)", yaxis_title="Yield (%)")
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("Latest curve — table")
+    st.dataframe(
+        latest.to_frame(name=f"{latest_date:%Y-%m-%d}").T.style.format("{:.2f}"),
+        use_container_width=True,
+    )
+
+
+def render_screener_tab() -> None:
+    st.header("Bond screener")
+    st.info(
+        "Data: TradingView's public bond scanner via the `tradingview-screener` "
+        "package (unofficial, no key). Unauthenticated, the scanner returns "
+        "only its **top 10 matches, sorted by S&P rating**, and ignores "
+        "server-side filters — so the filters below are applied here, in "
+        "Python, to those rows. This is a useful top-rated watchlist, not a "
+        "full-universe screen. It can break or be rate-limited if TradingView "
+        "changes the endpoint (that is what killed `tvscreener` on 30 Nov 2026)."
+    )
+    try:
+        with st.spinner("Fetching bonds from TradingView…"):
+            df, total = fetch_bonds()
+    except Exception as exc:  # noqa: BLE001 — show, don't hang
+        st.error(
+            "Could not fetch bonds from TradingView right now "
+            f"({type(exc).__name__}: {exc}). Please try again later."
+        )
+        return
+
+    st.caption(f"Scanner universe: {total:,} bonds · rows returned: {len(df)}")
+
+    st.sidebar.header("Filters")
+    ytm_min, ytm_max = st.sidebar.slider(
+        "Yield to maturity (%)", -2.0, 15.0, (0.0, 10.0), step=0.25,
+    )
+    max_years = st.sidebar.slider("Max years to maturity", 1, 30, 30)
+    ig_only = st.sidebar.checkbox("Investment grade only (S&P BBB- or better)", value=False)
+    countries = sorted(df["Country"].dropna().unique().tolist())
+    chosen_countries = st.sidebar.multiselect("Country", countries, default=countries)
+    ratings = sorted(df["S&P rating"].dropna().unique().tolist())
+    chosen_ratings = st.sidebar.multiselect("S&P rating", ratings, default=ratings)
+
+    filtered = df[
+        df["Yield to maturity %"].between(ytm_min, ytm_max)
+        & df["Years to maturity"].le(max_years)
+        & df["Country"].isin(chosen_countries)
+        & df["S&P rating"].isin(chosen_ratings)
+    ]
+    if ig_only:
+        filtered = filtered[filtered["S&P rating"].isin(INVESTMENT_GRADE)]
+    filtered = filtered.sort_values("Yield to maturity %", ascending=False).head(500)
+
+    if filtered.empty:
+        st.warning(
+            "No bonds match those filters in the rows returned. Loosen the "
+            "yield / maturity / rating filters, or note the 10-row cap above."
+        )
+        return
+
+    st.subheader(f"{len(filtered)} bond(s)")
+    st.dataframe(filtered, use_container_width=True)
+
+    st.subheader("Yield to maturity vs years to maturity")
+    fig = px.scatter(
+        filtered,
+        x="Years to maturity",
+        y="Yield to maturity %",
+        color="S&P rating",
+        hover_data=["Bond", "Coupon %", "Country", "Maturity date"],
+        title="Yield vs maturity, coloured by S&P rating",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def main() -> None:
+    st.set_page_config(page_title="Bond screener", layout="wide")
+    st.title("Bond screener")
+    st.caption("Free data, no API keys. See the notes in each tab for sources and limits.")
+    tab_curve, tab_screen = st.tabs(["Yield curve", "Bond screener"])
+    with tab_curve:
+        render_yield_curve_tab()
+    with tab_screen:
+        render_screener_tab()
+
+
+if __name__ == "__main__":
+    main()
