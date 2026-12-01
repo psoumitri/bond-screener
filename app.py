@@ -31,6 +31,7 @@ Data notes (shown in the app too):
 """
 
 import datetime as dt
+import io
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -78,6 +79,11 @@ TREASURY_FIELDS = [
 HEADERS = {"User-Agent": "Mozilla/5.0 (bond-screener; Streamlit)"}
 
 
+def _short_err(exc: Exception, limit: int = 200) -> str:
+    """One-line error for the UI — never dump a whole page into a banner."""
+    return f"{type(exc).__name__}: {str(exc)[:limit]}"
+
+
 @st.cache_data(ttl=86_400, show_spinner=False)  # 1 day
 def fetch_yield_curve_month(year: int, month: int) -> pd.DataFrame:
     """One month of daily par yield curves from the Treasury XML feed.
@@ -113,7 +119,9 @@ def fetch_yield_curve_month(year: int, month: int) -> pd.DataFrame:
         rows.append({"date": pd.to_datetime(date).date(), **vals})
     if rows:
         return pd.DataFrame(rows).set_index("date").sort_index()
-    # XML feed returned no entries — fall back to the HTML table.
+    # XML feed returned no entries — the month has no published data yet
+    # (happens on the 1st of the month, before the first business day's
+    # rates are out). Fall back to the HTML table for the same month.
     return _fetch_yield_curve_month_html(yyyymm)
 
 
@@ -121,11 +129,25 @@ def _fetch_yield_curve_month_html(yyyymm: str) -> pd.DataFrame:
     url = TREASURY_HTML_URL.format(yyyymm=yyyymm)
     resp = requests.get(url, headers=HEADERS, timeout=45)
     resp.raise_for_status()
-    tables = pd.read_html(resp.text)  # needs lxml
-    df = tables[0]
-    df = df[["Date"] + [label for label, _ in TENORS]]
-    df["Date"] = pd.to_datetime(df["Date"]).dt.date
-    return df.set_index("Date").sort_index()
+    # NOTE: pd.read_html() treats a plain string as a file path/URL, not
+    # as HTML — passing resp.text directly made it try to open the whole
+    # page as a filename ("File name too long"). Always wrap in StringIO.
+    # The Treasury site also returns its homepage instead of the table
+    # when the month has no data yet, so check the table really is a
+    # yield curve before using it.
+    try:
+        tables = pd.read_html(io.StringIO(resp.text))
+    except Exception:  # noqa: BLE001 — no parseable table on the page
+        raise ValueError(
+            f"No yield-curve table published for {yyyymm} yet"
+        ) from None
+    wanted = ["Date"] + [label for label, _ in TENORS]
+    for df in tables:
+        if list(df.columns[: len(wanted)]) == wanted or set(wanted) <= set(df.columns):
+            df = df[wanted]
+            df["Date"] = pd.to_datetime(df["Date"]).dt.date
+            return df.set_index("Date").sort_index()
+    raise ValueError(f"No yield-curve table published for {yyyymm} yet")
 
 
 def _curve_on_or_before(curves: pd.DataFrame, target: dt.date) -> pd.Series | None:
@@ -134,18 +156,37 @@ def _curve_on_or_before(curves: pd.DataFrame, target: dt.date) -> pd.Series | No
     return past.iloc[-1] if len(past) else None
 
 
+def _fetch_month_or_earlier(year: int, month: int) -> pd.DataFrame:
+    """The requested month's curves, or the nearest earlier month with data.
+
+    The current month has no data on the 1st (before the first business
+    day's rates publish), and "1 month ago" can land two months back on
+    the 1st too — so step backwards instead of trusting one month.
+    """
+    y, m = year, month
+    for _ in range(4):
+        try:
+            return fetch_yield_curve_month(y, m)
+        except Exception:  # noqa: BLE001 — try the previous month
+            m -= 1
+            if m == 0:
+                m, y = 12, y - 1
+    raise RuntimeError(f"No Treasury yield-curve data near {year}-{month:02d}")
+
+
 def get_curves() -> tuple[pd.DataFrame, pd.Series, pd.Series | None, pd.Series | None]:
     """Latest curve plus the curves ~1 month and ~1 year earlier.
 
     Returns (all_recent_rows, latest, one_month_ago, one_year_ago).
     """
     today = dt.date.today()
-    months = {(today.year, today.month)}
     one_month = today - dt.timedelta(days=31)
     one_year = today - dt.timedelta(days=365)
-    months.add((one_month.year, one_month.month))
-    months.add((one_year.year, one_year.month))
-    frames = [fetch_yield_curve_month(y, m) for (y, m) in sorted(months)]
+    frames = [
+        _fetch_month_or_earlier(today.year, today.month),
+        _fetch_month_or_earlier(one_month.year, one_month.month),
+        _fetch_month_or_earlier(one_year.year, one_year.month),
+    ]
     curves = pd.concat(frames).sort_index()
     curves = curves[~curves.index.duplicated(keep="last")]
     latest = curves.iloc[-1]
@@ -393,7 +434,7 @@ def render_yield_curve_tab() -> None:
     except Exception as exc:  # noqa: BLE001 — show, don't hang
         st.error(
             "Could not fetch the Treasury yield curve right now "
-            f"({type(exc).__name__}: {exc}). Please try again later."
+            f"({_short_err(exc)}). Please try again later."
         )
         return
 
@@ -454,7 +495,7 @@ def render_screener_tab() -> None:
     except Exception as exc:  # noqa: BLE001 — show, don't hang
         st.error(
             "Could not fetch bonds from TradingView right now "
-            f"({type(exc).__name__}: {exc}). Please try again later."
+            f"({_short_err(exc)}). Please try again later."
         )
         return
 
@@ -531,7 +572,7 @@ def render_finra_tab() -> None:
     except Exception as exc:  # noqa: BLE001 — show, don't hang
         st.error(
             "Could not fetch the FINRA TRACE bond list right now "
-            f"({type(exc).__name__}: {exc}). Please try again later."
+            f"({_short_err(exc)}). Please try again later."
         )
         return
 
