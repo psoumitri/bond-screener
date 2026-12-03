@@ -1,6 +1,6 @@
 """Bond screener — a free, standalone Streamlit app.
 
-Three tabs:
+Four tabs:
   1. Yield curve — US Treasury daily par yield curve (official Treasury XML
      feed, no key), today vs 1 month ago vs 1 year ago, plus the 2s10s spread.
   2. Bond screener — global bonds via TradingView's public bond scanner
@@ -8,6 +8,10 @@ Three tabs:
   3. US corporate bonds — the full FINRA TRACE corporate/agency bond list
      (through the `openbb-finra` package, no key), with yield to maturity
      approximated from each bond's last sale price, coupon and maturity.
+  4. Convertible bonds — the same FINRA TRACE list filtered to the bonds
+     TRACE flags as convertible, with price vs par as a rough moneyness
+     proxy. TRACE reports no conversion price, ratio or underlying ticker,
+     so this tab cannot show conversion premium, parity or delta.
 
 Data notes (shown in the app too):
   * `tvscreener`, the package this app was originally planned around, was
@@ -26,6 +30,12 @@ Data notes (shown in the app too):
     throughout the UI. Where TRACE also reports a last-sale yield, the
     two agree to a median of 0.03 percentage points (verified 30 Nov 2026
     on ~32,000 bonds).
+  * TRACE does flag convertibles (`isConvertible`): 2,161 in the list
+    on 2 Dec 2026, 751 of them fixed-coupon, priced and traded in the
+    last year. But it reports no conversion price, conversion ratio or
+    underlying ticker, so no conversion premium, parity or delta can be
+    computed from this feed — the fourth tab says so plainly and uses
+    price vs par as a rough moneyness proxy instead.
   * FRED CSV downloads timed out repeatedly from the test machine, so FRED
     is not used; the Treasury XML feed is the yield-curve source.
 """
@@ -49,10 +59,13 @@ TREASURY_XML_URL = (
     "interest-rates/pages/xml?data=daily_treasury_yield_curve"
     "&field_tdr_date_value_month={yyyymm}"
 )
-TREASURY_HTML_URL = (
+# Yearly archive CSVs — the working fallback now the per-month XML
+# endpoint 404s and the TextView HTML table is rendered by JavaScript
+# (pd.read_html finds no tables on it, verified 2 Dec 2026).
+TREASURY_CSV_ARCHIVE_URL = (
     "https://home.treasury.gov/resource-center/data-chart-center/"
-    "interest-rates/TextView?type=daily_treasury_yield_curve"
-    "&field_tdr_date_value_month={yyyymm}"
+    "interest-rates/daily-treasury-rate-archives/"
+    "par-yield-curve-rates-{year}.csv"
 )
 
 # (label, years) — the tenors plotted, in order.
@@ -89,18 +102,25 @@ def fetch_yield_curve_month(year: int, month: int) -> pd.DataFrame:
     """One month of daily par yield curves from the Treasury XML feed.
 
     Returns a DataFrame indexed by date, one column per tenor label.
-    Falls back to parsing the Treasury HTML table for the same month.
+    Falls back to the Treasury's yearly archive CSV for the same month
+    whenever the XML request or parse fails.
     Raises on failure so the caller can show a friendly error.
     """
     yyyymm = f"{year}{month:02d}"
     url = TREASURY_XML_URL.format(yyyymm=yyyymm)
-    resp = requests.get(url, headers=HEADERS, timeout=45)
-    resp.raise_for_status()
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=45)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+    except Exception:  # noqa: BLE001 — any XML failure falls back to CSV
+        # The XML endpoint 404s for recent months (verified 2 Dec 2026),
+        # so an HTTP error or unparseable response falls back to the
+        # Treasury archive CSV for the same month instead of raising.
+        return _fetch_yield_curve_month_csv(yyyymm)
     ns = {
         "m": "http://schemas.microsoft.com/ado/2007/08/dataservices/metadata",
         "d": "http://schemas.microsoft.com/ado/2007/08/dataservices",
     }
-    root = ET.fromstring(resp.text)
     rows = []
     for props in root.findall(".//m:properties", ns):
         def _get(tag: str):
@@ -121,33 +141,35 @@ def fetch_yield_curve_month(year: int, month: int) -> pd.DataFrame:
         return pd.DataFrame(rows).set_index("date").sort_index()
     # XML feed returned no entries — the month has no published data yet
     # (happens on the 1st of the month, before the first business day's
-    # rates are out). Fall back to the HTML table for the same month.
-    return _fetch_yield_curve_month_html(yyyymm)
+    # rates are out). Fall back to the archive CSV for the same month.
+    return _fetch_yield_curve_month_csv(yyyymm)
 
 
-def _fetch_yield_curve_month_html(yyyymm: str) -> pd.DataFrame:
-    url = TREASURY_HTML_URL.format(yyyymm=yyyymm)
+def _fetch_yield_curve_month_csv(yyyymm: str) -> pd.DataFrame:
+    """One month of curves from the Treasury's yearly archive CSV.
+
+    Same return shape as the XML path: a DataFrame indexed by date,
+    one column per tenor label. Raises if the month has no rows yet
+    (so the caller can step back to an earlier month).
+    """
+    year, month = int(yyyymm[:4]), int(yyyymm[4:])
+    url = TREASURY_CSV_ARCHIVE_URL.format(year=year)
     resp = requests.get(url, headers=HEADERS, timeout=45)
     resp.raise_for_status()
-    # NOTE: pd.read_html() treats a plain string as a file path/URL, not
-    # as HTML — passing resp.text directly made it try to open the whole
-    # page as a filename ("File name too long"). Always wrap in StringIO.
-    # The Treasury site also returns its homepage instead of the table
-    # when the month has no data yet, so check the table really is a
-    # yield curve before using it.
-    try:
-        tables = pd.read_html(io.StringIO(resp.text))
-    except Exception:  # noqa: BLE001 — no parseable table on the page
-        raise ValueError(
-            f"No yield-curve table published for {yyyymm} yet"
-        ) from None
-    wanted = ["Date"] + [label for label, _ in TENORS]
-    for df in tables:
-        if list(df.columns[: len(wanted)]) == wanted or set(wanted) <= set(df.columns):
-            df = df[wanted]
-            df["Date"] = pd.to_datetime(df["Date"]).dt.date
-            return df.set_index("Date").sort_index()
-    raise ValueError(f"No yield-curve table published for {yyyymm} yet")
+    df = pd.read_csv(io.StringIO(resp.text))
+    df["Date"] = pd.to_datetime(df["Date"])
+    wanted = [label for label, _ in TENORS]
+    missing = [c for c in wanted if c not in df.columns]
+    if missing:
+        raise ValueError(f"Archive CSV lacks tenor columns: {missing}")
+    month_df = df[
+        (df["Date"].dt.year == year) & (df["Date"].dt.month == month)
+    ]
+    if month_df.empty:
+        raise ValueError(f"No yield-curve data published for {yyyymm} yet")
+    month_df = month_df[["Date"] + wanted].copy()
+    month_df["Date"] = month_df["Date"].dt.date
+    return month_df.set_index("Date").sort_index()
 
 
 def _curve_on_or_before(curves: pd.DataFrame, target: dt.date) -> pd.Series | None:
@@ -346,6 +368,14 @@ def _clean_finra(raw: list[dict]) -> tuple[pd.DataFrame, dict]:
         df["lastSaleYield"] if "lastSaleYield" in df.columns else np.nan,
         errors="coerce",
     )
+    # Convertible count in the raw list (the converts tab reports it).
+    # Values may be booleans or "True"/"False" strings — normalise both.
+    if "isConvertible" in df.columns:
+        stats["convertible"] = int(
+            df["isConvertible"].astype(str).str.lower().eq("true").sum()
+        )
+    else:
+        stats["convertible"] = 0
 
     df = df[df["lastSalePrice"].notna()]
     stats["with_price"] = len(df)
@@ -370,10 +400,26 @@ def _clean_finra(raw: list[dict]) -> tuple[pd.DataFrame, dict]:
     df["approx_ytm_pct"] = _approx_ytm_pct(
         df["lastSalePrice"], df["couponRate"], df["years_to_maturity"]
     )
+    # The lower YTM bound exists to drop junk rows, but on a convert a
+    # deeply negative YTM reflects equity option value, not junk — so
+    # converts are exempt from the lower bound (the +30% cap still
+    # applies to every row).
+    is_conv = (
+        df["isConvertible"].astype(str).str.lower().eq("true")
+        if "isConvertible" in df.columns
+        else False
+    )
     df = df[
-        df["approx_ytm_pct"].between(FINRA_YTM_MIN_PCT, FINRA_YTM_MAX_PCT)
+        (df["approx_ytm_pct"] <= FINRA_YTM_MAX_PCT)
+        & (is_conv | (df["approx_ytm_pct"] >= FINRA_YTM_MIN_PCT))
     ]
     stats["with_sane_ytm"] = len(df)
+    if "isConvertible" in df.columns:
+        stats["convertible_clean"] = int(
+            df["isConvertible"].astype(str).str.lower().eq("true").sum()
+        )
+    else:
+        stats["convertible_clean"] = 0
     return df, stats
 
 
@@ -662,12 +708,143 @@ def render_finra_tab() -> None:
     st.plotly_chart(fig, use_container_width=True)
 
 
+def render_converts_tab() -> None:
+    st.header("Convertible bonds")
+    st.info(
+        "Data: the same FINRA TRACE list as the US corporate bonds tab — "
+        "this tab just filters it to the bonds TRACE flags as convertible. "
+        "It reuses that tab's cached fetch, so there is no second download.\n\n"
+        "**What this tab cannot show.** TRACE reports no conversion price, "
+        "conversion ratio or underlying ticker, so there is no conversion "
+        "premium, parity or delta here. **Price vs par is a rough moneyness "
+        "proxy**: above par leans equity-like, below par leans credit-like. "
+        "A negative approx YTM on a convert usually reflects equity option "
+        "value, not a loss.\n\n"
+        "The same cleaning as the FINRA tab applies (fixed coupons only, a "
+        "trade in the last year, approx YTM no higher than +30%) — except "
+        "converts are exempt from the FINRA tab's −2% lower YTM bound, "
+        "so the most equity-like names trading far above par are included."
+    )
+    try:
+        with st.spinner(
+            "Fetching ~300,000 US corporate bonds from FINRA TRACE — "
+            "first load takes about 15 seconds, then it is cached for a day…"
+        ):
+            df, stats = fetch_finra_bonds()
+    except Exception as exc:  # noqa: BLE001 — show, don't hang
+        st.error(
+            "Could not fetch the FINRA TRACE bond list right now "
+            f"({_short_err(exc)}). Please try again later."
+        )
+        return
+
+    st.caption(
+        f"TRACE list: {stats['raw']:,} bonds · convertible bonds in the "
+        f"list: {stats['convertible']:,} · surviving cleaning: "
+        f"{stats['convertible_clean']:,} · last trade in "
+        f"the data: {df['Last trade date'].max():%d %B %Y}"
+    )
+    if df.empty:
+        st.warning("No bonds survived cleaning. Please try again later.")
+        return
+
+    converts = df[
+        df["Convertible"].astype(str).str.lower().eq("true")
+    ].copy()
+    converts["Price vs par %"] = (
+        converts["Last sale price (% of par)"] / 100.0 - 1.0
+    ) * 100.0
+    if converts.empty:
+        st.warning("No convertible bonds survived cleaning. Please try again later.")
+        return
+
+    # Filters — in the main area, mirroring the FINRA tab. Keys are
+    # namespaced ("conv_...") because the FINRA tab has widgets with
+    # the same labels, and Streamlit IDs are global, not per-tab.
+    f1, f2, f3 = st.columns(3)
+    par_filter = f1.selectbox(
+        "Price vs par",
+        ["All", "Above par (price > 100)", "Below par (price < 100)"],
+        key="conv_par_filter",
+    )
+    min_years = f2.slider("Min years to maturity", 0, 50, 0, key="conv_min_years")
+    max_years = f3.slider("Max years to maturity", 1, 50, 30, key="conv_max_years")
+    g1, g2, g3 = st.columns([2, 1, 1])
+    issuer_query = g1.text_input(
+        "Issuer name contains", value="",
+        placeholder="e.g. Apple — TRACE abbreviates names (MTRS = General Motors)",
+        key="conv_issuer_query",
+    )
+    ig_only = g2.checkbox(
+        "Investment grade only", value=False,
+        help="TRACE grade is not 'High Yield'.",
+        key="conv_ig_only",
+    )
+    exclude_144a = g3.checkbox(
+        "Exclude Rule 144A", value=False,
+        help="Rule 144A bonds are private placements, generally not "
+        "available to retail investors.",
+        key="conv_exclude_144a",
+    )
+
+    filtered = converts[
+        converts["Years to maturity"].between(min_years, max_years)
+    ]
+    if par_filter.startswith("Above"):
+        filtered = filtered[filtered["Price vs par %"] > 0]
+    elif par_filter.startswith("Below"):
+        filtered = filtered[filtered["Price vs par %"] < 0]
+    if ig_only:
+        filtered = filtered[filtered["TRACE grade"] != "High Yield"]
+    if exclude_144a:
+        filtered = filtered[~filtered["Rule 144A"].fillna(False)]
+    if issuer_query.strip():
+        filtered = filtered[
+            filtered["Issuer"].str.contains(issuer_query.strip(), case=False, na=False)
+        ]
+    filtered = filtered.sort_values("Price vs par %", ascending=False)
+
+    if filtered.empty:
+        st.warning(
+            "No convertible bonds match those filters. Loosen the maturity "
+            "range, clear the issuer search, or switch price vs par to All."
+        )
+        return
+
+    st.subheader(f"{len(filtered):,} convertible bond(s) match")
+    display_cols = [
+        "CUSIP", "Issuer", "Coupon %", "Maturity date",
+        "Years to maturity", "Last sale price (% of par)",
+        "Price vs par %", "Approx YTM %", "Last sale yield % (TRACE)",
+        "TRACE grade", "Last trade date", "Rule 144A",
+    ]
+    table = filtered[display_cols].head(5_000)
+    st.dataframe(table, use_container_width=True)
+    if len(filtered) > len(table):
+        st.caption(
+            f"Table shows the top {len(table):,} by price vs par "
+            f"(of {len(filtered):,} matching)."
+        )
+
+    st.subheader("Last sale price vs years to maturity")
+    fig = px.scatter(
+        filtered,
+        x="Years to maturity",
+        y="Last sale price (% of par)",
+        color="Approx YTM %",
+        hover_data=["Issuer", "Coupon %", "Price vs par %", "Maturity date"],
+        title="Last sale price vs maturity, coloured by approx YTM %",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="Bond screener", layout="wide")
     st.title("Bond screener")
     st.caption("Free data, no API keys. See the notes in each tab for sources and limits.")
-    tab_curve, tab_screen, tab_finra = st.tabs(
-        ["Yield curve", "Bond screener", "US corporate bonds (FINRA TRACE)"]
+    tab_curve, tab_screen, tab_finra, tab_converts = st.tabs(
+        ["Yield curve", "Bond screener", "US corporate bonds (FINRA TRACE)",
+         "Convertible bonds"]
     )
     with tab_curve:
         render_yield_curve_tab()
@@ -675,6 +852,8 @@ def main() -> None:
         render_screener_tab()
     with tab_finra:
         render_finra_tab()
+    with tab_converts:
+        render_converts_tab()
 
 
 if __name__ == "__main__":
