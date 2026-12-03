@@ -294,6 +294,11 @@ FINRA_MAX_COUPON_PCT = 25.0
 FINRA_YTM_MIN_PCT = -2.0
 FINRA_YTM_MAX_PCT = 30.0
 FINRA_TRADE_RECENCY_DAYS = 365
+# Bump when _clean_finra or the column renames in fetch_finra_bonds
+# change: the 1-day cache otherwise keeps serving data cleaned by the
+# old code (live, 3 Dec 2026, it served a stats dict without the
+# 'convertible' keys and crashed the converts tab).
+_FINRA_CACHE_VERSION = 2
 
 
 def _approx_ytm_pct(price, coupon, years) -> np.ndarray:
@@ -424,12 +429,16 @@ def _clean_finra(raw: list[dict]) -> tuple[pd.DataFrame, dict]:
 
 
 @st.cache_data(ttl=86_400, show_spinner=False)  # 1 day
-def fetch_finra_bonds() -> tuple[pd.DataFrame, dict]:
+def fetch_finra_bonds(
+    cache_version: int = _FINRA_CACHE_VERSION,
+) -> tuple[pd.DataFrame, dict]:
     """Full FINRA TRACE corporate/agency bond list, cleaned, with an
     approximate yield to maturity per bond.
 
     Returns (dataframe, stats). The raw list is ~306,000 rows and takes
     ~15 seconds to fetch; it is cached for a day. Raises on failure.
+    The cache_version argument exists only to bust that cache when the
+    cleaning changes (see _FINRA_CACHE_VERSION).
     """
     try:
         from openbb_finra.models.bond_list import FinraBondListFetcher
@@ -443,6 +452,7 @@ def fetch_finra_bonds() -> tuple[pd.DataFrame, dict]:
     query = FinraBondListFetcher.transform_query({"bond_type": "CA"})
     raw = asyncio.run(FinraBondListFetcher.aextract_data(query, {}))
     df, stats = _clean_finra(raw)
+    stats["fetch_version"] = cache_version
     df = df.rename(columns={
         "cusip": "CUSIP",
         "issuerName": "Issuer",
@@ -740,12 +750,17 @@ def render_converts_tab() -> None:
 
     st.caption(
         f"TRACE list: {stats['raw']:,} bonds · convertible bonds in the "
-        f"list: {stats['convertible']:,} · surviving cleaning: "
-        f"{stats['convertible_clean']:,} · last trade in "
+        f"list: {stats.get('convertible', 0):,} · surviving cleaning: "
+        f"{stats.get('convertible_clean', 0):,} · last trade in "
         f"the data: {df['Last trade date'].max():%d %B %Y}"
     )
     if df.empty:
         st.warning("No bonds survived cleaning. Please try again later.")
+        return
+    if "Convertible" not in df.columns:
+        # A cached fetch from before the converts tab existed.
+        st.info("The bond data is still refreshing with the new converts "
+                "cleaning — please try again in a minute.")
         return
 
     converts = df[
