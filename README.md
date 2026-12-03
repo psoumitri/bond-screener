@@ -22,13 +22,24 @@ US Treasury yield curve — no API keys needed. Built with Streamlit + Plotly.
   scatter of approximate yield to maturity vs years to maturity,
   coloured by TRACE grade. Yield to maturity is **approximate** (see
   caveats).
+- **Convertible bonds tab (FINRA TRACE)** — the same TRACE list
+  filtered to the bonds TRACE flags as convertible, with filters for
+  price vs par (above / below par), min and max years to maturity,
+  investment grade only, issuer name and Rule 144A; a sortable table
+  and a Plotly scatter of last sale price vs years to maturity,
+  coloured by approximate YTM. Price vs par is a rough moneyness proxy
+  only — TRACE reports no conversion terms (see caveats).
 
 ## Data sources and caveats
 
 - **Yield curve:** US Department of the Treasury, daily par yield curve
   rates XML feed (`home.treasury.gov/.../pages/xml?data=daily_treasury_yield_curve`),
-  free, no key. Falls back to parsing the Treasury HTML table for the same
-  month. Business days only; published late afternoon US time.
+  free, no key. Falls back to the Treasury's yearly archive CSV
+  (`.../daily-treasury-rate-archives/par-yield-curve-rates-YYYY.csv`)
+  for the same month whenever the XML request fails — the XML feed
+  404s for recent months and the TextView table is JavaScript-rendered
+  (verified 2 Dec 2026). Business days only; published late afternoon
+  US time.
 - **Bonds:** TradingView's public bond scanner via the
   `tradingview-screener` package (unofficial wrapper, no key).
   **Important limits, verified 30 Nov 2026:**
@@ -73,6 +84,30 @@ US Treasury yield curve — no API keys needed. Built with Streamlit + Plotly.
   - TRACE reports no usable rating letter for most bonds (S&P rating
     is present for only ~25% of the list), so the tab grades by
     TRACE grade instead of a rating letter.
+- **Convertible bonds tab:** the same TRACE list, filtered to the
+  bonds TRACE flags as convertible (`isConvertible`). Verified
+  2 Dec 2026: **2,161 converts** in the list, 1,238 with a last sale
+  price, 865 traded in the last year, and **751 fixed-coupon, priced
+  and traded within a year** before the yield guard — **674 survive
+  cleaning** (320 above par, 346 below par, 8 at par; 599 High Yield
+  and 75 Investment Grade). In the full list 1,985 are High Yield
+  grade and only 176 Investment Grade — converts are mostly
+  growth-company debt. The tab reuses the FINRA tab's cached fetch
+  and the same cleaning (fixed coupons only, trade in the last year,
+  approx YTM no higher than +30%), except converts are exempt from
+  the FINRA tab's −2% lower YTM bound.
+  - **What it cannot show — read this.** TRACE reports no conversion
+    price, conversion ratio or underlying ticker, so the tab has no
+    conversion premium, parity or delta. **Price vs par is a rough
+    moneyness proxy**: above par leans equity-like, below par leans
+    credit-like. A negative approx YTM on a convert usually reflects
+    equity option value, not a loss.
+  - **Deeply negative-YTM converts are included.** A convert trading
+    far above par has a deeply negative approx YTM — e.g. Cloudflare
+    0% 2030 at 151.26 on 2 Dec 2026 is about −11%, ON Semiconductor
+    0% 2027 at 138.75 is about −55% — and both appear in the tab,
+    because on a convert that negative yield is equity option value,
+    not a loss. The +30% upper cap still applies to every bond.
 - **FRED** CSV downloads were tested on 30 Nov 2026 and timed out
   repeatedly from the test machine, so FRED is not used.
 - Nothing here is investment advice. Yields and ratings are as reported
