@@ -4,7 +4,7 @@ Four tabs:
   1. Yield curve — US Treasury daily par yield curve (official Treasury XML
      feed, no key), today vs 1 month ago vs 1 year ago, plus the 2s10s spread.
   2. Bond screener — global bonds via TradingView's public bond scanner
-     (through the `tradingview-screener` package, no key).
+     (a direct call to the scanner, no key).
   3. US corporate bonds — the full FINRA TRACE corporate/agency bond list
      (through the `openbb-finra` package, no key), with yield to maturity
      approximated from each bond's last sale price, coupon and maturity.
@@ -15,8 +15,10 @@ Four tabs:
 
 Data notes (shown in the app too):
   * `tvscreener`, the package this app was originally planned around, was
-    discontinued on 30 Nov 2026 after a cease-and-desist from TradingView
-    and now contains no code. `tradingview-screener` is its replacement.
+    discontinued on 30 Nov 2026 after a cease-and-desist from TradingView.
+    Its replacement, `tradingview-screener`, then vanished from PyPI in
+    Dec 2026, breaking every fresh install — so this tab now calls
+    TradingView's scanner directly, with no middleman package.
   * Unauthenticated, TradingView's bond scanner returns only the top 10
     matches (sorted by S&P rating, best first) and ignores server-side
     filters/sorts. All filters in this app are therefore applied in Python
@@ -221,7 +223,7 @@ def get_curves() -> tuple[pd.DataFrame, pd.Series, pd.Series | None, pd.Series |
 
 
 # ---------------------------------------------------------------------------
-# Bond screener — TradingView public bond scanner via tradingview-screener
+# Bond screener — TradingView public bond scanner, direct call (no library)
 # ---------------------------------------------------------------------------
 
 BOND_COLUMNS = [
@@ -232,6 +234,52 @@ BOND_COLUMNS = [
 ]
 INVESTMENT_GRADE = {"AAA", "AA+", "AA", "AA-", "A+", "A", "A-", "BBB+", "BBB", "BBB-"}
 
+_TV_SCANNER_URL = "https://scanner.tradingview.com/bond/scan"
+_TV_HEADERS = {
+    "authority": "scanner.tradingview.com",
+    "sec-ch-ua": '" Not A;Brand";v="99", "Chromium";v="98", "Google Chrome";v="98"',
+    "accept": "text/plain, */*; q=0.01",
+    "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "sec-ch-ua-mobile": "?0",
+    "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/98.0.4758.102 Safari/537.36"),
+    "sec-ch-ua-platform": '"Windows"',
+    "origin": "https://www.tradingview.com",
+    "sec-fetch-site": "same-site",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-dest": "empty",
+    "referer": "https://www.tradingview.com/",
+    "accept-language": "en-US,en;q=0.9,it;q=0.8",
+}
+
+
+def _tv_scan_bonds():
+    """POST the bond scan to TradingView's scanner; return (total, frame).
+
+    Direct replacement for the tradingview-screener library's bond()
+    preset (same URL, columns, sort and range). The frame has the same
+    shape the library returned: an exchange-prefixed 'ticker' column
+    plus the requested columns in order.
+    """
+    payload = {
+        "markets": ["bond"],
+        "symbols": {},
+        "options": {"lang": "en"},
+        "columns": BOND_COLUMNS,
+        "sort": {"sortBy": "bond_snp_rating_lt", "sortOrder": "desc"},
+        "range": [0, 50],
+        "ignore_unknown_fields": False,
+    }
+    resp = requests.post(_TV_SCANNER_URL, json=payload, headers=_TV_HEADERS, timeout=30)
+    resp.raise_for_status()
+    obj = resp.json()
+    columns = ["ticker", *BOND_COLUMNS]
+    df = pd.DataFrame(
+        ([row["s"], *row["d"]] for row in obj["data"]), columns=columns
+    )
+    return int(obj["totalCount"]), df
+
 
 @st.cache_data(ttl=3_600, show_spinner=False)  # 1 hour
 def fetch_bonds() -> tuple[pd.DataFrame, int]:
@@ -241,13 +289,7 @@ def fetch_bonds() -> tuple[pd.DataFrame, int]:
     returns its top 10 rows unauthenticated, sorted by S&P rating —
     see the note in the screener tab. Raises on failure.
     """
-    from tradingview_screener.screeners import bond
-
-    total, df = (
-        bond()
-        .select(*BOND_COLUMNS)
-        .get_scanner_data()
-    )
+    total, df = _tv_scan_bonds()
     if df is None or df.empty:
         return pd.DataFrame(columns=BOND_COLUMNS), int(total or 0)
     df = df.copy()
@@ -525,20 +567,20 @@ def render_yield_curve_tab() -> None:
         title="Treasury par yield curve",
     )
     fig.update_layout(xaxis_title="Maturity (years)", yaxis_title="Yield (%)")
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     st.subheader("Latest curve — table")
     st.dataframe(
         latest.to_frame(name=f"{latest_date:%Y-%m-%d}").T.style.format("{:.2f}"),
-        use_container_width=True,
+        width="stretch",
     )
 
 
 def render_screener_tab() -> None:
     st.header("Bond screener")
     st.info(
-        "Data: TradingView's public bond scanner via the `tradingview-screener` "
-        "package (unofficial, no key). Unauthenticated, the scanner returns "
+        "Data: TradingView's public bond scanner, called directly "
+        "(unofficial, no key). Unauthenticated, the scanner returns "
         "only its **top 10 matches, sorted by S&P rating**, and ignores "
         "server-side filters — so the filters below are applied here, in "
         "Python, to those rows. This is a useful top-rated watchlist, not a "
@@ -586,7 +628,7 @@ def render_screener_tab() -> None:
         return
 
     st.subheader(f"{len(filtered)} bond(s)")
-    st.dataframe(filtered, use_container_width=True)
+    st.dataframe(filtered, width="stretch")
 
     st.subheader("Yield to maturity vs years to maturity")
     fig = px.scatter(
@@ -597,7 +639,7 @@ def render_screener_tab() -> None:
         hover_data=["Bond", "Coupon %", "Country", "Maturity date"],
         title="Yield vs maturity, coloured by S&P rating",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def render_finra_tab() -> None:
@@ -693,7 +735,7 @@ def render_finra_tab() -> None:
         "Industry", "Last trade date",
     ]
     table = filtered[display_cols].head(5_000)
-    st.dataframe(table, use_container_width=True)
+    st.dataframe(table, width="stretch")
     if len(filtered) > len(table):
         st.caption(
             f"Table shows the top {len(table):,} by approximate YTM "
@@ -715,7 +757,7 @@ def render_finra_tab() -> None:
         hover_data=["Issuer", "Coupon %", "Last sale price (% of par)", "Maturity date"],
         title="Approximate YTM vs maturity, coloured by TRACE grade",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def render_converts_tab() -> None:
@@ -834,7 +876,7 @@ def render_converts_tab() -> None:
         "TRACE grade", "Last trade date", "Rule 144A",
     ]
     table = filtered[display_cols].head(5_000)
-    st.dataframe(table, use_container_width=True)
+    st.dataframe(table, width="stretch")
     if len(filtered) > len(table):
         st.caption(
             f"Table shows the top {len(table):,} by price vs par "
@@ -850,7 +892,7 @@ def render_converts_tab() -> None:
         hover_data=["Issuer", "Coupon %", "Price vs par %", "Maturity date"],
         title="Last sale price vs maturity, coloured by approx YTM %",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
 
 def main() -> None:
