@@ -40,13 +40,14 @@ US Treasury yield curve — no API keys needed. Built with Streamlit + Plotly.
   404s for recent months and the TextView table is JavaScript-rendered
   (verified 2 Dec 2026). Business days only; published late afternoon
   US time.
-- **Bonds:** TradingView's public bond scanner via the
-  `tradingview-screener` package (unofficial wrapper, no key).
+- **Bonds:** TradingView's public bond scanner, called directly
+  (unofficial, no key).
   **Important limits, verified 30 Nov 2026:**
   - The `tvscreener` package this app was originally planned around was
     discontinued on 30 Nov 2026 after a cease-and-desist notice from
-    TradingView, Inc., and now contains no code. `tradingview-screener`
-    (v3.2.2) is its replacement, hitting the same public endpoints.
+    TradingView, Inc. Its replacement, `tradingview-screener`, then
+    vanished from PyPI in Dec 2026 — so the app now calls the scanner
+    directly, with no middleman package.
   - Unauthenticated, the scanner returns only its **top 10 matches,
     sorted by S&P rating (best first)** and ignores server-side filters,
     sorts and pagination. All filters in the app are therefore applied
